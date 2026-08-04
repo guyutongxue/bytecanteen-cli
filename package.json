@@ -1,0 +1,25 @@
+{
+  "name": "bytecanteen-bot",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.18.0",
+  "engines": {
+    "node": ">= 26.0.0"
+  },
+  "scripts": {
+    "bytecanteen": "node src/cli.ts",
+    "check": "tsc --noEmit",
+    "getLarkSessionId": "node src/session.ts",
+    "test": "node --test test/*.test.ts"
+  },
+  "bin": {
+    "bytecanteen": "./src/cli.ts"
+  },
+  "dependencies": {
+    "puppeteer": "^25.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.1.2",
+    "typescript": "~6.0.3"
+  }
+}

@@ -1,0 +1,143 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { parseMenuDate, runCli, todayInShanghai } from "../src/cli.ts";
+import type {
+  Building,
+  CredentialStore,
+  Credentials,
+  MealTime,
+  MenuData,
+} from "../src/types.ts";
+
+class TextBuffer {
+  value = "";
+
+  write(chunk: string): void {
+    this.value += chunk;
+  }
+}
+
+class MemoryCredentialStore implements CredentialStore {
+  value: Credentials = {};
+
+  async read(): Promise<Credentials> {
+    return { ...this.value };
+  }
+
+  async write(credentials: Credentials): Promise<void> {
+    this.value = { ...credentials };
+  }
+}
+
+const MENU: MenuData = {
+  buildingCode: "MDBD00000302",
+  buildingName: null,
+  cityCode: "MDCY00000001",
+  cityName: "北京市",
+  hidingReason: null,
+  isShowTimeLabel: true,
+  mealTimeCode: "LUNCH",
+  mealTimeName: "午餐",
+  menuEndTime: "14:00:00",
+  menuSites: [],
+  menuStartTime: "12:00:00",
+};
+
+const BUILDING: Building = {
+  address: "北京市海淀区",
+  cityName: "北京市",
+  mdmCode: "MDBD00000302",
+  regionName: "海淀区",
+};
+
+function runtimeFixture() {
+  const stdout = new TextBuffer();
+  const stderr = new TextBuffer();
+  const credentials = new MemoryCredentialStore();
+  const menuCalls: { buildingCode: string; date: string; meal: MealTime }[] = [];
+  const imageCalls: { date: string; outputPath: string }[] = [];
+  return {
+    credentials,
+    imageCalls,
+    menuCalls,
+    runtime: {
+      client: {
+        getMenu: async (buildingCode: string, meal: MealTime, date: string) => {
+          menuCalls.push({ buildingCode, meal, date });
+          return MENU;
+        },
+        login: async () => "lark-session",
+        searchBuildings: async () => [BUILDING],
+      },
+      credentials,
+      renderMenu: async (_menu: MenuData, date: string, outputPath: string) => {
+        imageCalls.push({ date, outputPath });
+      },
+      stderr,
+      stdout,
+    },
+    stderr,
+    stdout,
+  };
+}
+
+test("menu prints JSON and renders only when output is specified", async () => {
+  const fixture = runtimeFixture();
+
+  await runCli(
+    ["menu", "MDBD00000302", "lunch", "--date", "2026-08-04", "--output", "menu.webp"],
+    fixture.runtime,
+  );
+
+  assert.deepEqual(fixture.menuCalls, [
+    { buildingCode: "MDBD00000302", date: "2026-08-04", meal: "lunch" },
+  ]);
+  assert.deepEqual(fixture.imageCalls, [{ date: "2026-08-04", outputPath: "menu.webp" }]);
+  assert.deepEqual(JSON.parse(fixture.stdout.value), MENU);
+  assert.equal(fixture.stderr.value, "");
+});
+
+test("buildings outputs the raw building list", async () => {
+  const fixture = runtimeFixture();
+
+  await runCli(["buildings", "二号楼", "--page", "2", "--size", "20"], fixture.runtime);
+
+  assert.deepEqual(JSON.parse(fixture.stdout.value), [BUILDING]);
+});
+
+test("auth commands persist manually supplied sessions without exposing them", async () => {
+  const fixture = runtimeFixture();
+
+  await runCli(["auth", "set-lark-session", "lark-secret"], fixture.runtime);
+  await runCli(
+    ["auth", "set-smartcanteen-session", "smart-secret", "--expires-at", "2030-01-01T00:00:00Z"],
+    fixture.runtime,
+  );
+  await runCli(["auth", "status"], fixture.runtime);
+
+  assert.deepEqual(fixture.credentials.value, {
+    larkSessionId: "lark-secret",
+    smartcanteenExpiresAt: "2030-01-01T00:00:00.000Z",
+    smartcanteenSessionId: "smart-secret",
+  });
+  assert.match(fixture.stdout.value, /smartcanteenSessionSaved/);
+  assert.doesNotMatch(fixture.stdout.value, /smart-secret|lark-secret/);
+});
+
+test("argument errors are sent to stderr without writing JSON", async () => {
+  const fixture = runtimeFixture();
+
+  await assert.rejects(
+    runCli(["menu", "MDBD00000302", "brunch"], fixture.runtime),
+    /Meal time must be one of/,
+  );
+
+  assert.equal(fixture.stdout.value, "");
+  assert.match(fixture.stderr.value, /Meal time must be one of/);
+});
+
+test("validates exact calendar dates and uses Shanghai local dates", () => {
+  assert.equal(parseMenuDate("2026-02-28"), "2026-02-28");
+  assert.throws(() => parseMenuDate("2026-02-29"), /valid calendar date/);
+  assert.equal(todayInShanghai(new Date("2026-08-03T16:30:00.000Z")), "2026-08-04");
+});
