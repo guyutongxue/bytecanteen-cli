@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, rm, symlink } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { parseMenuDate, runCli, todayInShanghai } from "../src/cli.ts";
 import type {
@@ -140,4 +144,18 @@ test("validates exact calendar dates and uses Shanghai local dates", () => {
   assert.equal(parseMenuDate("2026-02-28"), "2026-02-28");
   assert.throws(() => parseMenuDate("2026-02-29"), /valid calendar date/);
   assert.equal(todayInShanghai(new Date("2026-08-03T16:30:00.000Z")), "2026-08-04");
+});
+
+test("runs the CLI entrypoint when launched through a package-manager symlink", async () => {
+  const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "bytecanteen-cli-"));
+  const linkedCli = path.join(temporaryDirectory, "bytecanteen");
+  await symlink(new URL("../src/cli.ts", import.meta.url), linkedCli);
+
+  try {
+    const result = spawnSync(process.execPath, [linkedCli, "--help"], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /^Usage:\n  bytecanteen menu/m);
+  } finally {
+    await rm(temporaryDirectory, { force: true, recursive: true });
+  }
 });

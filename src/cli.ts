@@ -1,7 +1,5 @@
 #!/usr/bin/env node
 
-import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { SmartCanteenClient, hasUsableSmartCanteenSession } from "./client.ts";
 import { FileCredentialStore } from "./credentials.ts";
@@ -317,11 +315,7 @@ const AUTH_HELP = `Usage:
 const SET_SMARTCANTEEN_SESSION_HELP =
   "Usage: bytecanteen auth set-smartcanteen-session <id> [--expires-at ISO-8601]";
 
-const entrypoint = process.argv[1];
-if (
-  entrypoint !== undefined &&
-  pathToFileURL(path.resolve(entrypoint)).href === import.meta.url
-) {
+if (import.meta.main) {
   runCli(process.argv.slice(2)).catch(() => {
     process.exitCode = 1;
   });
