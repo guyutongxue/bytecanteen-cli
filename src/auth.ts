@@ -28,7 +28,10 @@ export class PuppeteerLarkSessionAcquirer implements LarkSessionAcquirer {
         const sessionCookie = (await page.cookies(LARK_URL)).find(
           (cookie) => cookie.name === SESSION_COOKIE_NAME,
         );
-        if (sessionCookie?.value) {
+        const isPageEnvironmentReady = await page.evaluate(() =>
+          Boolean(Reflect.get(globalThis, "_env")),
+        );
+        if (sessionCookie?.value && isPageEnvironmentReady) {
           return sessionCookie.value;
         }
         await sleep(POLL_INTERVAL_MS);
