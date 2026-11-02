@@ -8,7 +8,6 @@ import type {
   Building,
   CredentialStore,
   Credentials,
-  LarkSessionAcquirer,
   MenuData,
 } from "../src/types.ts";
 
@@ -27,20 +26,6 @@ class MemoryCredentialStore implements CredentialStore {
   async write(credentials: Credentials): Promise<void> {
     this.value = { ...credentials };
     this.writes += 1;
-  }
-}
-
-class FixedLarkSessionAcquirer implements LarkSessionAcquirer {
-  calls = 0;
-  private readonly sessionId: string;
-
-  constructor(sessionId = "fresh-lark-session") {
-    this.sessionId = sessionId;
-  }
-
-  async acquire(): Promise<string> {
-    this.calls += 1;
-    return this.sessionId;
   }
 }
 
@@ -74,7 +59,6 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 test("uses a valid cached SmartCanteen token for menu requests", async () => {
   const credentials = new MemoryCredentialStore({
-    larkSessionId: "lark-session",
     smartcanteenExpiresAt: "2030-01-01T00:00:00.000Z",
     smartcanteenSessionId: "cached-token",
   });
@@ -101,45 +85,59 @@ test("uses a valid cached SmartCanteen token for menu requests", async () => {
   });
 });
 
-test("refreshes an expired token through Mina and SmartCanteen login", async () => {
-  const credentials = new MemoryCredentialStore({
-    larkSessionId: "saved-lark-session",
+for (const cachedSession of [
+  {},
+  {
     smartcanteenExpiresAt: "2020-01-01T00:00:00.000Z",
     smartcanteenSessionId: "expired-token",
-  });
-  const calls: { body: unknown; input: string; token: string | null }[] = [];
-  const client = new SmartCanteenClient({
-    credentials,
-    fetchImplementation: async (input, init) => {
-      const address = String(input);
-      calls.push({
-        input: address,
-        body: init?.body === undefined ? undefined : JSON.parse(String(init.body)),
-        token: new Headers(init?.headers).get("lark-miniapp-token"),
-      });
-      if (address.includes("mina/v2/login")) {
-        return jsonResponse({ code: 0, data: { code: "mina-code" } });
-      }
-      if (address.includes("login/v3")) {
-        return jsonResponse({ code: 200, data: { expiresIn: 2_000_000_000, token: "fresh-token" } });
-      }
-      return jsonResponse({ code: 200, data: MENU, message: "success" });
-    },
-    now: () => Date.parse("2026-08-04T00:00:00.000Z"),
-  });
+  },
+]) {
+  test(`refreshes a ${cachedSession.smartcanteenSessionId === undefined ? "missing" : "expired"} token through Mina and SmartCanteen login`, async () => {
+    const credentials = new MemoryCredentialStore({
+      larkSessionId: "saved-lark-session",
+      ...cachedSession,
+    });
+    const calls: { body: unknown; input: string; token: string | null }[] = [];
+    const client = new SmartCanteenClient({
+      credentials,
+      fetchImplementation: async (input, init) => {
+        const address = String(input);
+        calls.push({
+          input: address,
+          body: init?.body === undefined ? undefined : JSON.parse(String(init.body)),
+          token: new Headers(init?.headers).get("lark-miniapp-token"),
+        });
+        if (address.includes("mina/v2/login")) {
+          return jsonResponse({ code: 0, data: { code: "mina-code" } });
+        }
+        if (address.includes("login/v3")) {
+          return jsonResponse({ code: 200, data: { expiresIn: 2_000_000_000, token: "fresh-token" } });
+        }
+        return jsonResponse({ code: 200, data: MENU, message: "success" });
+      },
+      now: () => Date.parse("2026-08-04T00:00:00.000Z"),
+    });
 
-  await client.getMenu("MDBD00000302", "lunch", "2026-08-04");
+    await client.getMenu("MDBD00000302", "lunch", "2026-08-04");
 
-  assert.equal(calls.length, 3);
-  assert.deepEqual(calls[0]?.body, {
-    appid: "cli_9f847db13cead00d",
-    sessionid: "saved-lark-session",
+    assert.equal(calls.length, 3);
+    assert.deepEqual(calls[0]?.body, {
+      appid: "cli_9f847db13cead00d",
+      sessionid: "saved-lark-session",
+    });
+    assert.match(calls[1]?.input ?? "", /login\/v3\?code=mina-code$/);
+    assert.equal(calls[2]?.token, "fresh-token");
+    assert.equal(credentials.value.smartcanteenSessionId, "fresh-token");
+    assert.equal(credentials.value.smartcanteenExpiresAt, "2033-05-18T03:33:20.000Z");
+    assert.equal(credentials.value.larkSessionId, "saved-lark-session");
+    assert.equal(credentials.writes, 1);
+
+    await client.getMenu("MDBD00000302", "lunch", "2026-08-04");
+    assert.equal(calls.length, 4);
+    assert.equal(calls[3]?.token, "fresh-token");
+    assert.equal(credentials.writes, 1);
   });
-  assert.match(calls[1]?.input ?? "", /login\/v3\?code=mina-code$/);
-  assert.equal(calls[2]?.token, "fresh-token");
-  assert.equal(credentials.value.smartcanteenSessionId, "fresh-token");
-  assert.equal(credentials.value.smartcanteenExpiresAt, "2033-05-18T03:33:20.000Z");
-});
+}
 
 test("retries an authentication-failed menu request once with a refreshed token", async () => {
   const credentials = new MemoryCredentialStore({
@@ -174,67 +172,137 @@ test("retries an authentication-failed menu request once with a refreshed token"
   assert.equal(credentials.value.smartcanteenSessionId, "good-token");
 });
 
-test("reacquires an invalid Lark session and preserves it with the refreshed token", async () => {
-  const credentials = new MemoryCredentialStore({ larkSessionId: "invalid-lark-session" });
-  const acquirer = new FixedLarkSessionAcquirer();
-  let minaCalls = 0;
+test("requires a manually configured Lark session when no usable token exists", async () => {
+  const credentials = new MemoryCredentialStore();
+  let fetchCalls = 0;
   const client = new SmartCanteenClient({
     credentials,
-    larkSessionAcquirer: acquirer,
+    fetchImplementation: async () => {
+      fetchCalls += 1;
+      throw new Error("Unexpected request without credentials");
+    },
+  });
+
+  await assert.rejects(
+    client.getMenu("MDBD00000302", "lunch", "2026-08-04"),
+    /Lark session is required.*bytecanteen auth set-lark-session <id>/,
+  );
+  await assert.rejects(
+    client.searchBuildings("二号楼", 1, 20),
+    /Lark session is required.*bytecanteen auth set-lark-session <id>/,
+  );
+  assert.equal(fetchCalls, 0);
+  assert.equal(credentials.writes, 0);
+});
+
+for (const status of [200, 401, 403]) {
+  test(`requires a manual update when Lark rejects the supplied session (HTTP ${status})`, async () => {
+    const credentials = new MemoryCredentialStore({ larkSessionId: "invalid-lark-session" });
+    let fetchCalls = 0;
+    const client = new SmartCanteenClient({
+      credentials,
+      fetchImplementation: async (input, init) => {
+        fetchCalls += 1;
+        assert.match(String(input), /mina\/v2\/login$/);
+        assert.equal(JSON.parse(String(init?.body)).sessionid, "invalid-lark-session");
+        return jsonResponse({ code: 401, message: "session invalid-lark-session expired" }, status);
+      },
+    });
+
+    await assert.rejects(client.getMenu("MDBD00000302", "lunch", "2026-08-04"), (error: Error) => {
+      assert.match(error.message, /bytecanteen auth set-lark-session <id>/);
+      assert.doesNotMatch(error.message, /invalid-lark-session/);
+      return true;
+    });
+
+    assert.equal(fetchCalls, 1);
+    assert.equal(credentials.writes, 0);
+    assert.deepEqual(credentials.value, { larkSessionId: "invalid-lark-session" });
+  });
+}
+
+test("reports rejected Mina codes without reacquiring Lark or retrying login", async () => {
+  const credentials = new MemoryCredentialStore({ larkSessionId: "saved-lark-session" });
+  let fetchCalls = 0;
+  const client = new SmartCanteenClient({
+    credentials,
     fetchImplementation: async (input, init) => {
+      fetchCalls += 1;
       const address = String(input);
       if (address.includes("mina/v2/login")) {
-        minaCalls += 1;
-        const sessionId = JSON.parse(String(init?.body)).sessionid;
-        if (sessionId === "invalid-lark-session") {
-          return jsonResponse({ code: 401, message: "session expired" }, 401);
-        }
+        assert.equal(JSON.parse(String(init?.body)).sessionid, "saved-lark-session");
+        return jsonResponse({ data: { code: "stale-mina-code" } });
+      }
+      assert.match(address, /login\/v3\?code=stale-mina-code$/);
+      return jsonResponse({ code: 401, message: "login session expired" });
+    },
+  });
+
+  await assert.rejects(
+    client.getMenu("MDBD00000302", "lunch", "2026-08-04"),
+    /Authentication failed.*bytecanteen auth set-lark-session <id>/,
+  );
+
+  assert.equal(fetchCalls, 2);
+  assert.equal(credentials.writes, 0);
+  assert.deepEqual(credentials.value, { larkSessionId: "saved-lark-session" });
+});
+
+test("automatically obtains a missing token for building searches", async () => {
+  const credentials = new MemoryCredentialStore({
+    larkSessionId: "saved-lark-session",
+    smartcanteenExpiresAt: "2020-01-01T00:00:00.000Z",
+  });
+  let fetchCalls = 0;
+  const client = new SmartCanteenClient({
+    credentials,
+    fetchImplementation: async (input, init) => {
+      fetchCalls += 1;
+      const address = String(input);
+      if (address.includes("mina/v2/login")) {
+        assert.equal(JSON.parse(String(init?.body)).sessionid, "saved-lark-session");
         return jsonResponse({ data: { code: "mina-code" } });
       }
       if (address.includes("login/v3")) {
-        return jsonResponse({ data: { token: "good-token" } });
+        return jsonResponse({ data: { token: "fresh-token" } });
       }
-      return jsonResponse({ code: 200, data: MENU, message: "success" });
+      assert.equal(new Headers(init?.headers).get("lark-miniapp-token"), "fresh-token");
+      return jsonResponse({ code: 200, data: [BUILDING] });
     },
   });
 
-  await client.getMenu("MDBD00000302", "lunch", "2026-08-04");
-
-  assert.equal(minaCalls, 2);
-  assert.equal(acquirer.calls, 1);
-  assert.equal(credentials.value.larkSessionId, "fresh-lark-session");
-  assert.equal(credentials.value.smartcanteenSessionId, "good-token");
+  assert.deepEqual(await client.searchBuildings("二号楼", 1, 20), [BUILDING]);
+  assert.equal(fetchCalls, 3);
+  assert.deepEqual(credentials.value, {
+    larkSessionId: "saved-lark-session",
+    smartcanteenSessionId: "fresh-token",
+  });
 });
 
-test("reacquires Lark when SmartCanteen rejects a Mina code", async () => {
-  const credentials = new MemoryCredentialStore({ larkSessionId: "saved-lark-session" });
-  const acquirer = new FixedLarkSessionAcquirer();
+test("stops after one automatic refresh if the query still fails authentication", async () => {
+  const credentials = new MemoryCredentialStore({
+    larkSessionId: "saved-lark-session",
+    smartcanteenSessionId: "rejected-token",
+  });
+  let fetchCalls = 0;
   const client = new SmartCanteenClient({
     credentials,
-    larkSessionAcquirer: acquirer,
-    fetchImplementation: async (input, init) => {
+    fetchImplementation: async (input) => {
+      fetchCalls += 1;
       const address = String(input);
       if (address.includes("mina/v2/login")) {
-        const sessionId = JSON.parse(String(init?.body)).sessionid;
-        return jsonResponse({
-          data: { code: sessionId === "saved-lark-session" ? "stale-mina-code" : "fresh-mina-code" },
-        });
+        return jsonResponse({ data: { code: "mina-code" } });
       }
-      if (address.includes("login/v3?code=stale-mina-code")) {
-        return jsonResponse({ code: 401, message: "login session expired" });
+      if (address.includes("login/v3")) {
+        return jsonResponse({ data: { token: "fresh-token" } });
       }
-      if (address.includes("login/v3?code=fresh-mina-code")) {
-        return jsonResponse({ data: { token: "good-token" } });
-      }
-      return jsonResponse({ code: 200, data: MENU, message: "success" });
+      return jsonResponse({ code: 401, message: "token rejected" }, 401);
     },
   });
 
-  await client.getMenu("MDBD00000302", "lunch", "2026-08-04");
-
-  assert.equal(acquirer.calls, 1);
-  assert.equal(credentials.value.larkSessionId, "fresh-lark-session");
-  assert.equal(credentials.value.smartcanteenSessionId, "good-token");
+  await assert.rejects(client.getMenu("MDBD00000302", "lunch", "2026-08-04"), /token rejected/);
+  assert.equal(fetchCalls, 4);
+  assert.equal(credentials.writes, 1);
 });
 
 test("searches buildings with the expected query and authentication header", async () => {

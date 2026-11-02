@@ -1,10 +1,8 @@
-import { PuppeteerLarkSessionAcquirer } from "./auth.ts";
 import { FileCredentialStore } from "./credentials.ts";
 import type {
   Building,
   CredentialStore,
   Credentials,
-  LarkSessionAcquirer,
   MealTime,
   MenuData,
   MenuItem,
@@ -28,7 +26,6 @@ interface ApiReply {
 interface ClientOptions {
   credentials?: CredentialStore;
   fetchImplementation?: FetchImplementation;
-  larkSessionAcquirer?: LarkSessionAcquirer;
   now?: () => number;
 }
 
@@ -47,14 +44,11 @@ export class RemoteRequestError extends Error {
 export class SmartCanteenClient {
   private readonly credentials: CredentialStore;
   private readonly fetchImplementation: FetchImplementation;
-  private readonly larkSessionAcquirer: LarkSessionAcquirer;
   private readonly now: () => number;
 
   constructor(options: ClientOptions = {}) {
     this.credentials = options.credentials ?? new FileCredentialStore();
     this.fetchImplementation = options.fetchImplementation ?? fetch;
-    this.larkSessionAcquirer =
-      options.larkSessionAcquirer ?? new PuppeteerLarkSessionAcquirer();
     this.now = options.now ?? Date.now;
   }
 
@@ -98,13 +92,6 @@ export class SmartCanteenClient {
     return parseBuildingsResponse(reply);
   }
 
-  async login(): Promise<string> {
-    const larkSessionId = await this.larkSessionAcquirer.acquire();
-    const credentials = await this.credentials.read();
-    await this.credentials.write({ ...credentials, larkSessionId });
-    return larkSessionId;
-  }
-
   private async requestWithAuthentication(
     request: (smartcanteenSessionId: string) => Promise<Response>,
   ): Promise<ApiReply> {
@@ -134,17 +121,25 @@ export class SmartCanteenClient {
       return credentials.smartcanteenSessionId;
     }
 
-    let minaCode = await this.getMinaCode(credentials);
+    const larkSessionId = credentials.larkSessionId;
+    if (larkSessionId === undefined || larkSessionId.trim().length === 0) {
+      throw new Error(
+        "Lark session is required. Set it with: bytecanteen auth set-lark-session <id>",
+      );
+    }
+
     let login: { expiresIn: unknown; token: string };
     try {
+      const minaCode = await this.requestMinaCode(larkSessionId);
       login = await this.exchangeMinaCode(minaCode);
     } catch (error: unknown) {
       if (!isAuthenticationError(error)) {
         throw error;
       }
-      const refreshedLarkSessionId = await this.login();
-      minaCode = await this.requestMinaCode(refreshedLarkSessionId);
-      login = await this.exchangeMinaCode(minaCode);
+      throw new Error(
+        "Authentication failed using the configured Lark session. Update it with: bytecanteen auth set-lark-session <id>",
+        { cause: error },
+      );
     }
     const smartcanteenExpiresAt = expiryFromServer(login.expiresIn, this.now());
     const latestCredentials = await this.credentials.read();
@@ -159,23 +154,6 @@ export class SmartCanteenClient {
     }
     await this.credentials.write(freshCredentials);
     return login.token;
-  }
-
-  private async getMinaCode(credentials: Credentials): Promise<string> {
-    let larkSessionId = credentials.larkSessionId;
-    if (larkSessionId === undefined) {
-      larkSessionId = await this.login();
-    }
-
-    try {
-      return await this.requestMinaCode(larkSessionId);
-    } catch (error: unknown) {
-      if (!isAuthenticationError(error)) {
-        throw error;
-      }
-      const refreshedLarkSessionId = await this.login();
-      return this.requestMinaCode(refreshedLarkSessionId);
-    }
   }
 
   private async requestMinaCode(larkSessionId: string): Promise<string> {

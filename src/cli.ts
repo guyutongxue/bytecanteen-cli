@@ -12,7 +12,6 @@ interface TextWriter {
 
 interface CanteenQueries {
   getMenu(buildingCode: string, timeCode: MealTime, menuDate: string): Promise<MenuData>;
-  login(): Promise<string>;
   searchBuildings(keyword: string, page: number, size: number): Promise<Building[]>;
 }
 
@@ -137,22 +136,13 @@ async function runAuth(argumentsList: string[], runtime: CliRuntime): Promise<vo
     return;
   }
 
-  if (subcommand === "login") {
-    if (remainingArguments.length !== 0) {
-      throw new Error("auth login does not accept arguments");
-    }
-    await runtime.client.login();
-    writeJson(runtime.stdout, { larkSessionSaved: true });
-    return;
-  }
-
   if (subcommand === "set-lark-session") {
     if (remainingArguments.length !== 1) {
       throw new Error("auth set-lark-session requires <id>");
     }
     const larkSessionId = requireNonEmpty(remainingArguments[0], "Lark session ID");
-    const credentials = await runtime.credentials.read();
-    await runtime.credentials.write({ ...credentials, larkSessionId });
+    // The next query must authenticate using the explicitly supplied Lark session.
+    await runtime.credentials.write({ larkSessionId });
     writeJson(runtime.stdout, { larkSessionSaved: true });
     return;
   }
@@ -303,15 +293,18 @@ function errorMessage(error: unknown): string {
 const HELP = `Usage:
   bytecanteen menu <building-code> <breakfast|lunch|dinner> [--date YYYY-MM-DD] [--output path]
   bytecanteen buildings <keyword> [--page N] [--size N]
-  bytecanteen auth <login|set-lark-session|set-smartcanteen-session|status>`;
+  bytecanteen auth <set-lark-session|set-smartcanteen-session|status>`;
 
 const MENU_HELP = "Usage: bytecanteen menu <building-code> <breakfast|lunch|dinner> [--date YYYY-MM-DD] [--output path]";
 const BUILDINGS_HELP = "Usage: bytecanteen buildings <keyword> [--page N] [--size N]";
 const AUTH_HELP = `Usage:
-  bytecanteen auth login
   bytecanteen auth set-lark-session <id>
   bytecanteen auth set-smartcanteen-session <id> [--expires-at ISO-8601]
-  bytecanteen auth status`;
+  bytecanteen auth status
+
+Set a Lark session manually before querying. Missing, expired, or rejected
+SmartCanteen sessions are refreshed automatically using the saved Lark session.
+Setting a Lark session clears the cached SmartCanteen session.`;
 const SET_SMARTCANTEEN_SESSION_HELP =
   "Usage: bytecanteen auth set-smartcanteen-session <id> [--expires-at ISO-8601]";
 

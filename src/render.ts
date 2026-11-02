@@ -21,14 +21,6 @@ interface DisplaySite {
   note: string | null;
 }
 
-const MUSLIM_SITE_NAMES = new Set([
-  "亚克西烤肉",
-  "新疆拌面",
-  "禧好牛肉面",
-  "九碗三行子",
-  "九碗十三花",
-]);
-
 const CATEGORY_DETAILS: Record<SiteKind, { color: string; title: string }> = {
   "set-meal": { title: "套餐", color: "#3c8cff" },
   "set-meal-muslim": { title: "清真套餐", color: "#1e9a63" },
@@ -184,7 +176,7 @@ function displaySiteFor(site: MenuSite): DisplaySite {
   const items = [...site.boxMealItems, ...site.selfServiceItems];
   const { name, note } = splitSiteLabel(site.siteLabel);
   const primaryKindCode = items[0]?.kindCode;
-  const isMuslim = MUSLIM_SITE_NAMES.has(name);
+  const isMuslim = name.includes("清真");
   let kind: SiteKind = "other";
 
   if (primaryKindCode === "KIND_SET_MEAL") {

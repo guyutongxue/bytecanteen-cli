@@ -49,7 +49,3 @@ export interface CredentialStore {
   read(): Promise<Credentials>;
   write(credentials: Credentials): Promise<void>;
 }
-
-export interface LarkSessionAcquirer {
-  acquire(): Promise<string>;
-}

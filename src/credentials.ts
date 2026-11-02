@@ -33,13 +33,6 @@ export function getCredentialFilePath(
   return path.join(getStateDirectory(environment, homeDirectory), CREDENTIAL_FILE_NAME);
 }
 
-export function getBrowserDataDirectory(
-  environment: NodeJS.ProcessEnv = process.env,
-  homeDirectory = os.homedir(),
-): string {
-  return path.join(getStateDirectory(environment, homeDirectory), "browser");
-}
-
 export function sanitizeCredentials(value: unknown): Credentials {
   if (!isRecord(value)) {
     return {};

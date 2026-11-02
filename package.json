@@ -9,7 +9,6 @@
   "scripts": {
     "bytecanteen": "node src/cli.ts",
     "check": "tsc --noEmit",
-    "getLarkSessionId": "node src/session.ts",
     "test": "node --test test/*.test.ts"
   },
   "bin": {

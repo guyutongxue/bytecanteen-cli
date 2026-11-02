@@ -70,7 +70,6 @@ function runtimeFixture() {
           menuCalls.push({ buildingCode, meal, date });
           return MENU;
         },
-        login: async () => "lark-session",
         searchBuildings: async () => [BUILDING],
       },
       credentials,
@@ -126,6 +125,50 @@ test("auth commands persist manually supplied sessions without exposing them", a
   });
   assert.match(fixture.stdout.value, /smartcanteenSessionSaved/);
   assert.doesNotMatch(fixture.stdout.value, /smart-secret|lark-secret/);
+});
+
+test("setting Lark clears the cached SmartCanteen session and expiry", async () => {
+  const fixture = runtimeFixture();
+  fixture.credentials.value = {
+    larkSessionId: "old-lark-secret",
+    smartcanteenSessionId: "old-smart-secret",
+    smartcanteenExpiresAt: "2030-01-01T00:00:00.000Z",
+  };
+
+  await runCli(["auth", "set-lark-session", "new-lark-secret"], fixture.runtime);
+  await runCli(["auth", "status"], fixture.runtime);
+
+  assert.deepEqual(fixture.credentials.value, { larkSessionId: "new-lark-secret" });
+  const output = fixture.stdout.value.trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(output[1], {
+    larkSessionSaved: true,
+    smartcanteenExpiresAt: null,
+    smartcanteenSessionSaved: false,
+    smartcanteenSessionUsable: false,
+  });
+  assert.doesNotMatch(fixture.stdout.value + fixture.stderr.value, /secret/);
+});
+
+test("rejects empty manual Lark sessions without overwriting credentials", async () => {
+  const fixture = runtimeFixture();
+  fixture.credentials.value = { larkSessionId: "saved-lark-session" };
+
+  await assert.rejects(
+    runCli(["auth", "set-lark-session", "  "], fixture.runtime),
+    /Lark session ID must not be empty/,
+  );
+
+  assert.deepEqual(fixture.credentials.value, { larkSessionId: "saved-lark-session" });
+  assert.equal(fixture.stdout.value, "");
+});
+
+test("the removed browser login command does not change credentials", async () => {
+  const fixture = runtimeFixture();
+
+  await assert.rejects(runCli(["auth", "login"], fixture.runtime), /Unknown auth command/);
+
+  assert.deepEqual(fixture.credentials.value, {});
+  assert.equal(fixture.stdout.value, "");
 });
 
 test("argument errors are sent to stderr without writing JSON", async () => {
