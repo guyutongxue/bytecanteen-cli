@@ -1,7 +1,9 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import type { CredentialStore, Credentials } from "./types.ts";
+import { sanitizeLarkCookies } from "./lark-cookies.ts";
 
 const STATE_DIRECTORY_NAME = "bytecanteen-bot";
 const CREDENTIAL_FILE_NAME = "credentials.json";
@@ -50,6 +52,8 @@ export function sanitizeCredentials(value: unknown): Credentials {
   if (larkSessionId !== undefined) {
     credentials.larkSessionId = larkSessionId;
   }
+  const larkCookies = sanitizeLarkCookies(value.larkCookies);
+  if (larkCookies.length > 0) credentials.larkCookies = larkCookies;
   if (smartcanteenSessionId !== undefined) {
     credentials.smartcanteenSessionId = smartcanteenSessionId;
   }
@@ -86,12 +90,14 @@ export class FileCredentialStore implements CredentialStore {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await chmod(directory, 0o700);
 
-    const temporaryFile = `${this.filePath}.${process.pid}.tmp`;
+    const temporaryFile = `${this.filePath}.${randomUUID()}.tmp`;
     const body = `${JSON.stringify(sanitizeCredentials(credentials), null, 2)}\n`;
-    await writeFile(temporaryFile, body, { encoding: "utf8", mode: 0o600 });
-    await chmod(temporaryFile, 0o600);
-    await rename(temporaryFile, this.filePath);
-    await chmod(this.filePath, 0o600);
+    try {
+      await writeFile(temporaryFile, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      await rename(temporaryFile, this.filePath);
+    } finally {
+      await rm(temporaryFile, { force: true });
+    }
   }
 }
 

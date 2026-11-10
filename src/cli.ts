@@ -4,6 +4,7 @@ import { parseArgs } from "node:util";
 import { SmartCanteenClient, hasUsableSmartCanteenSession } from "./client.ts";
 import { FileCredentialStore } from "./credentials.ts";
 import { imageFormatForPath, renderMenuToFile } from "./render.ts";
+import { LarkLoginError, LarkSessionManager, type LoginEvent, type LoginOptions, type LoginResult } from "./lark-session.ts";
 import type { Building, CredentialStore, MealTime, MenuData } from "./types.ts";
 
 interface TextWriter {
@@ -21,6 +22,8 @@ export interface CliRuntime {
   renderMenu: (menu: MenuData, menuDate: string, outputPath: string) => Promise<void>;
   stderr: TextWriter;
   stdout: TextWriter;
+  larkLogin?: (options: LoginOptions) => Promise<LoginResult>;
+  readSessionFromStdin?: () => Promise<string>;
 }
 
 export function createCliRuntime(): CliRuntime {
@@ -31,6 +34,16 @@ export function createCliRuntime(): CliRuntime {
     renderMenu: renderMenuToFile,
     stdout: process.stdout,
     stderr: process.stderr,
+    larkLogin: (options) => new LarkSessionManager({ credentials }).login(options),
+    readSessionFromStdin: async () => {
+      if (process.stdin.isTTY) throw new Error("--stdin requires piped input; use auth login for interactive sign-in.");
+      let input = "";
+      for await (const chunk of process.stdin) {
+        input += String(chunk);
+        if (input.length > 16_384) throw new Error("Session input is too large");
+      }
+      return input.trim();
+    },
   };
 }
 
@@ -41,7 +54,15 @@ export async function runCli(
   try {
     await runCommand(argumentsList, runtime);
   } catch (error: unknown) {
-    runtime.stderr.write(`${errorMessage(error)}\n`);
+    if (argumentsList[0] === "auth" && ["login", "refresh"].includes(argumentsList[1] ?? "") && argumentsList.includes("--json")) {
+      writeJson(runtime.stdout, {
+        event: "error",
+        code: error instanceof LarkLoginError ? error.code : "LOGIN_FAILED",
+        message: errorMessage(error),
+      });
+    } else {
+      runtime.stderr.write(`${errorMessage(error)}\n`);
+    }
     throw error;
   }
 }
@@ -138,12 +159,20 @@ async function runAuth(argumentsList: string[], runtime: CliRuntime): Promise<vo
 
   if (subcommand === "set-lark-session") {
     if (remainingArguments.length !== 1) {
-      throw new Error("auth set-lark-session requires <id>");
+      throw new Error("auth set-lark-session requires <id> or --stdin");
     }
-    const larkSessionId = requireNonEmpty(remainingArguments[0], "Lark session ID");
+    const value = remainingArguments[0] === "--stdin"
+      ? await requireStdinReader(runtime)()
+      : remainingArguments[0];
+    const larkSessionId = requireNonEmpty(value, "Lark session ID");
     // The next query must authenticate using the explicitly supplied Lark session.
     await runtime.credentials.write({ larkSessionId });
     writeJson(runtime.stdout, { larkSessionSaved: true });
+    return;
+  }
+
+  if (subcommand === "login" || subcommand === "refresh") {
+    await runLarkLogin(remainingArguments, runtime, subcommand === "refresh");
     return;
   }
 
@@ -167,6 +196,63 @@ async function runAuth(argumentsList: string[], runtime: CliRuntime): Promise<vo
   }
 
   throw new Error(`Unknown auth command: ${subcommand}`);
+}
+
+function requireStdinReader(runtime: CliRuntime): () => Promise<string> {
+  if (!runtime.readSessionFromStdin) throw new Error("Session stdin reader is unavailable");
+  return runtime.readSessionFromStdin;
+}
+
+async function runLarkLogin(argumentsList: string[], runtime: CliRuntime, force: boolean): Promise<void> {
+  const parsed = parseArgs({
+    args: argumentsList,
+    options: {
+      json: { type: "boolean" },
+      "timeout-ms": { type: "string" },
+      "poll-interval-ms": { type: "string" },
+      help: { short: "h", type: "boolean" },
+    },
+    strict: true,
+  });
+  if (parsed.values.help) {
+    runtime.stdout.write(`${LOGIN_HELP}\n`);
+    return;
+  }
+  const timeoutMs = parsePositiveInteger(parsed.values["timeout-ms"], "timeout-ms", 120_000);
+  const pollIntervalMs = parsePositiveInteger(parsed.values["poll-interval-ms"], "poll-interval-ms", 1_500);
+  if (timeoutMs > 2_147_483_647 || pollIntervalMs > 2_147_483_647) {
+    throw new Error("Login timeouts must not exceed 2147483647 ms");
+  }
+  if (!runtime.larkLogin) throw new Error("Lark login is unavailable in this runtime");
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  process.once("SIGINT", cancel);
+  process.once("SIGTERM", cancel);
+  const json = parsed.values.json === true;
+  try {
+    const result = await runtime.larkLogin({
+      force, timeoutMs, pollIntervalMs, signal: controller.signal,
+      onEvent: (event) => {
+        if (json) writeJson(runtime.stdout, event);
+        else runtime.stderr.write(loginProgress(event));
+      },
+      ...(!json ? { showTerminalQr: (qr: string) => runtime.stderr.write(`Scan with Feishu and confirm on your phone:\n${qr}\n`) } : {}),
+    });
+    if (json) writeJson(runtime.stdout, result);
+    else runtime.stdout.write(result.reused ? "Reused a valid Lark session.\n" : "Lark session saved. Canteen queries are ready.\n");
+  } finally {
+    process.removeListener("SIGINT", cancel);
+    process.removeListener("SIGTERM", cancel);
+  }
+}
+
+function loginProgress(event: LoginEvent): string {
+  switch (event.event) {
+    case "qr": return `QR image: ${event.qrImagePath}\nWaiting for Feishu scan; the image is removed when login ends.\n`;
+    case "waiting": return "Waiting for Feishu scan...\n";
+    case "scanned": return "QR scanned; confirm on your phone...\n";
+    case "approved": return "Approved; validating session_list with Mina...\n";
+  }
 }
 
 async function runSetSmartCanteenSession(
@@ -293,18 +379,33 @@ function errorMessage(error: unknown): string {
 const HELP = `Usage:
   bytecanteen menu <building-code> <breakfast|lunch|dinner> [--date YYYY-MM-DD] [--output path]
   bytecanteen buildings <keyword> [--page N] [--size N]
-  bytecanteen auth <set-lark-session|set-smartcanteen-session|status>`;
+  bytecanteen auth <login|refresh|set-lark-session|set-smartcanteen-session|status>`;
 
 const MENU_HELP = "Usage: bytecanteen menu <building-code> <breakfast|lunch|dinner> [--date YYYY-MM-DD] [--output path]";
 const BUILDINGS_HELP = "Usage: bytecanteen buildings <keyword> [--page N] [--size N]";
 const AUTH_HELP = `Usage:
-  bytecanteen auth set-lark-session <id>
+  bytecanteen auth login [--json] [--timeout-ms 120000] [--poll-interval-ms 1500]
+  bytecanteen auth refresh [--json] [--timeout-ms 120000] [--poll-interval-ms 1500]
+  bytecanteen auth set-lark-session <id> | --stdin
   bytecanteen auth set-smartcanteen-session <id> [--expires-at ISO-8601]
   bytecanteen auth status
 
-Set a Lark session manually before querying. Missing, expired, or rejected
-SmartCanteen sessions are refreshed automatically using the saved Lark session.
-Setting a Lark session clears the cached SmartCanteen session.`;
+Login reuses a Mina-validated session or asks you to scan a Feishu QR code.
+Refresh always starts a new QR login. Both validate and save the full session_list cookie value.
+Use --json for newline-delimited events (qr, waiting, scanned, approved, complete, error).
+Status inspects local state only; it does not validate a session remotely.
+Missing, expired, or rejected SmartCanteen sessions are refreshed automatically
+using the saved Lark session.
+Replacing a Lark session clears the cached SmartCanteen session.
+Credentials are private files in $XDG_STATE_HOME/bytecanteen-bot or ~/.local/state/bytecanteen-bot.`;
+const LOGIN_HELP = `Usage: bytecanteen auth <login|refresh> [--json] [--timeout-ms 120000] [--poll-interval-ms 1500]
+
+login validates and reuses saved sessions; refresh always requests a new scan.
+--json streams one JSON event per line to stdout without terminal QR art.
+The qr event includes qrImagePath and expiresAt (local deadline). Display the PNG
+while keeping this process alive; scan and approve in Feishu. complete means the
+session_list cookie value was accepted by Mina and saved. Errors exit nonzero.
+The QR image is deleted on success, failure, timeout, or cancellation.`;
 const SET_SMARTCANTEEN_SESSION_HELP =
   "Usage: bytecanteen auth set-smartcanteen-session <id> [--expires-at ISO-8601]";
 

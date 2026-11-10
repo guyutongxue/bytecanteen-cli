@@ -52,6 +52,17 @@ export class SmartCanteenClient {
     this.now = options.now ?? Date.now;
   }
 
+  async validateLarkSession(larkSessionId: string, signal?: AbortSignal): Promise<boolean> {
+    try {
+      await this.requestMinaCode(larkSessionId, signal);
+      return true;
+    } catch (error: unknown) {
+      if (!(error instanceof RemoteRequestError && error.status >= 500) && isAuthenticationError(error)) return false;
+      // Do not expose response bodies, which can contain session identifiers.
+      throw new Error("Could not validate Lark session with Mina; check connectivity and retry.");
+    }
+  }
+
   async getMenu(
     buildingCode: string,
     timeCode: MealTime,
@@ -124,7 +135,7 @@ export class SmartCanteenClient {
     const larkSessionId = credentials.larkSessionId;
     if (larkSessionId === undefined || larkSessionId.trim().length === 0) {
       throw new Error(
-        "Lark session is required. Set it with: bytecanteen auth set-lark-session <id>",
+        "Lark session is required. Run bytecanteen auth login, or bytecanteen auth set-lark-session <id>",
       );
     }
 
@@ -137,7 +148,7 @@ export class SmartCanteenClient {
         throw error;
       }
       throw new Error(
-        "Authentication failed using the configured Lark session. Update it with: bytecanteen auth set-lark-session <id>",
+        "Authentication failed using the configured Lark session. Run bytecanteen auth refresh, or bytecanteen auth set-lark-session <id>",
         { cause: error },
       );
     }
@@ -156,10 +167,12 @@ export class SmartCanteenClient {
     return login.token;
   }
 
-  private async requestMinaCode(larkSessionId: string): Promise<string> {
+  private async requestMinaCode(larkSessionId: string, signal?: AbortSignal): Promise<string> {
     const reply = await readApiReply(
       await this.fetchImplementation(MINA_LOGIN_URL, {
         method: "POST",
+        redirect: "error",
+        signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]),
         headers: {
           "Content-Type": "application/json",
         },
@@ -225,8 +238,12 @@ async function readApiReply(response: Response): Promise<ApiReply> {
 
 function parseMinaLoginResponse(reply: ApiReply): string {
   const record = requireRecord(reply.body, "Invalid response from Lark Mina login", reply);
+  if (record.code !== undefined && record.code !== 0) {
+    throw remoteError("Lark Mina login failed", reply);
+  }
   const data = requireRecord(record.data, "Lark Mina login did not return data", reply);
   const code = requireString(data.code, "Lark Mina login did not return a code", reply);
+  if (code.length === 0) throw remoteError("Lark Mina login returned an empty code", reply);
   if (!isSuccessStatus(reply.status)) {
     throw remoteError("Lark Mina login failed", reply);
   }

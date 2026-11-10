@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { parseMenuDate, runCli, todayInShanghai } from "../src/cli.ts";
+import { LarkLoginError, type LoginOptions } from "../src/lark-session.ts";
 import type {
   Building,
   CredentialStore,
@@ -162,13 +163,80 @@ test("rejects empty manual Lark sessions without overwriting credentials", async
   assert.equal(fixture.stdout.value, "");
 });
 
-test("the removed browser login command does not change credentials", async () => {
+test("login help does not change credentials or start authentication", async () => {
   const fixture = runtimeFixture();
 
-  await assert.rejects(runCli(["auth", "login"], fixture.runtime), /Unknown auth command/);
+  await runCli(["auth", "login", "--help"], fixture.runtime);
 
   assert.deepEqual(fixture.credentials.value, {});
-  assert.equal(fixture.stdout.value, "");
+  assert.match(fixture.stdout.value, /session_list/);
+});
+
+for (const command of ["login", "refresh"]) {
+  test(`${command} emits parseable JSON events without terminal QR art`, async () => {
+    const fixture = runtimeFixture();
+    await runCli(["auth", command, "--json", "--timeout-ms", "300000", "--poll-interval-ms", "2000"], {
+      ...fixture.runtime,
+      larkLogin: async (options: LoginOptions) => {
+        assert.equal(options.force, command === "refresh");
+        assert.equal(options.timeoutMs, 300_000);
+        assert.equal(options.pollIntervalMs, 2_000);
+        assert.equal(options.showTerminalQr, undefined);
+        options.onEvent({ event: "qr", qrImagePath: "/tmp/qr.png", expiresAt: "2030-01-01T00:00:00Z" });
+        options.onEvent({ event: "scanned" });
+        return { event: "complete", larkSessionSaved: true, reused: false };
+      },
+    });
+    const events = fixture.stdout.value.trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(events.map((event) => event.event), ["qr", "scanned", "complete"]);
+    assert.equal(fixture.stderr.value, "");
+  });
+}
+
+test("interactive login displays QR and progress, then a readable result", async () => {
+  const fixture = runtimeFixture();
+  await runCli(["auth", "login"], {
+    ...fixture.runtime,
+    larkLogin: async (options) => {
+      options.showTerminalQr?.("QR ART");
+      options.onEvent({ event: "scanned" });
+      return { event: "complete", larkSessionSaved: true, reused: false };
+    },
+  });
+  assert.match(fixture.stderr.value, /QR ART/);
+  assert.match(fixture.stderr.value, /confirm on your phone/);
+  assert.match(fixture.stdout.value, /Lark session saved/);
+});
+
+test("JSON login failures include a stable error code and restore signal listeners", async () => {
+  const fixture = runtimeFixture();
+  const listenerCount = process.listenerCount("SIGINT");
+  await assert.rejects(runCli(["auth", "refresh", "--json"], {
+    ...fixture.runtime,
+    larkLogin: async () => { throw new LarkLoginError("QR_EXPIRED", "QR expired"); },
+  }), /QR expired/);
+  assert.deepEqual(JSON.parse(fixture.stdout.value), { event: "error", code: "QR_EXPIRED", message: "QR expired" });
+  assert.equal(fixture.stderr.value, "");
+  assert.equal(process.listenerCount("SIGINT"), listenerCount);
+});
+
+test("invalid login timing arguments fail before invoking login", async () => {
+  for (const value of ["0", "-1", "1.5", "2147483648", "Infinity"]) {
+    const fixture = runtimeFixture();
+    await assert.rejects(runCli(["auth", "login", `--timeout-ms=${value}`], {
+      ...fixture.runtime,
+      larkLogin: async () => { assert.fail("Login must not run"); },
+    }), /positive integer|must not exceed/);
+  }
+});
+
+test("manual session import supports stdin without exposing the value", async () => {
+  const fixture = runtimeFixture();
+  await runCli(["auth", "set-lark-session", "--stdin"], {
+    ...fixture.runtime, readSessionFromStdin: async () => "stdin-secret",
+  });
+  assert.deepEqual(fixture.credentials.value, { larkSessionId: "stdin-secret" });
+  assert.doesNotMatch(fixture.stdout.value + fixture.stderr.value, /stdin-secret/);
 });
 
 test("argument errors are sent to stderr without writing JSON", async () => {

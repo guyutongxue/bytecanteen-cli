@@ -1,3 +1,5 @@
+import type { SerializedCookie } from "tough-cookie";
+
 export type MealTime = "breakfast" | "lunch" | "dinner";
 
 export interface MenuItem {
@@ -41,6 +43,7 @@ export interface Building extends Record<string, unknown> {
 
 export interface Credentials {
   larkSessionId?: string;
+  larkCookies?: SerializedCookie[];
   smartcanteenExpiresAt?: string;
   smartcanteenSessionId?: string;
 }

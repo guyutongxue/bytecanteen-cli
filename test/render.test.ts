@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, stat } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -55,16 +55,35 @@ const MENU: MenuData = {
   menuStartTime: "12:00:00",
 };
 
-test("builds escaped HTML using menu categories from the legacy renderer", () => {
+test("builds escaped HTML and classifies unmarked stalls as ordinary self-service", () => {
   const html = menuHtml(MENU, "2026-08-04");
 
-  assert.match(html, /套餐/);
-  assert.match(html, /清真自助/);
+  assert.match(html, /<h2>套餐<\/h2>/);
+  assert.match(html, /<h2>自助<\/h2>/);
+  assert.doesNotMatch(html, /<h2>清真自助<\/h2>/);
   assert.match(html, /麻辣香锅/);
   assert.match(html, /微辣/);
   assert.match(html, /&lt;二号楼&gt;/);
   assert.match(html, /鱼香肉丝 &lt;特供&gt;/);
 });
+
+for (const siteLabel of ["清真新疆拌面", "新疆拌面【清真】"]) {
+  test(`classifies explicitly marked self-service stalls as halal: ${siteLabel}`, () => {
+    assert.ok(MENU.menuSites);
+    const menu: MenuData = {
+      ...MENU,
+      menuSites: MENU.menuSites.map((site) =>
+        site.siteId === 2 ? { ...site, siteLabel } : site,
+      ),
+    };
+
+    const html = menuHtml(menu, "2026-08-04");
+
+    assert.match(html, /<h2>清真自助<\/h2>/);
+    assert.doesNotMatch(html, /<h2>自助<\/h2>/);
+    assert.match(html, /牛肉拌面/);
+  });
+}
 
 test("validates image extensions", () => {
   assert.equal(imageFormatForPath("menu.png"), "png");
@@ -73,8 +92,9 @@ test("validates image extensions", () => {
   assert.throws(() => imageFormatForPath("menu.gif"), /must end in/);
 });
 
-test("renders a non-empty PNG file", async () => {
+test("renders a non-empty PNG file", async (context) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "bytecanteen-render-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
   const outputPath = path.join(directory, "nested", "menu.png");
 
   await renderMenuToFile(MENU, "2026-08-04", outputPath);
