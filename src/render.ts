@@ -176,7 +176,7 @@ function displaySiteFor(site: MenuSite): DisplaySite {
   const items = [...site.boxMealItems, ...site.selfServiceItems];
   const { name, note } = splitSiteLabel(site.siteLabel);
   const primaryKindCode = items[0]?.kindCode;
-  const isMuslim = name.includes("清真");
+  const isMuslim = name.includes("清真") || note?.includes("清真") || false;
   let kind: SiteKind = "other";
 
   if (primaryKindCode === "KIND_SET_MEAL") {
